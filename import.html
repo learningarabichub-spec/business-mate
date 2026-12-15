@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Business Mate · Import bank history</title>
+<style>
+  :root { color-scheme: light dark; --b: #8884; }
+  body { font: 15px/1.5 system-ui, -apple-system, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 16px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .muted { opacity: .7; }
+  .card { border: 1px solid var(--b); border-radius: 12px; padding: 16px; margin: 16px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--b); }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  button { font: inherit; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--b); cursor: pointer; }
+  button.primary { background: #1f6f5c; color: #fff; border-color: #1f6f5c; }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=text] { font: inherit; padding: 2px 6px; width: 110px; }
+  .err { color: #c0392b; }
+  .ok { color: #1f8a4c; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<h1>Import bank history</h1>
+<p class="muted">Add old transactions from ING or bunq CSV statements. Only days before the bank connection starts are added, so nothing is counted twice, and running the same file again adds nothing.</p>
+
+<div class="card" id="who">Checking sign-in…</div>
+
+<div class="card">
+  <p><b>1.</b> Choose the CSV files (you can pick several at once).</p>
+  <input type="file" id="files" accept=".csv,text/csv" multiple disabled>
+  <div id="list"></div>
+  <p style="margin-top:12px"><button class="primary" id="go" disabled>Import</button></p>
+  <div id="out"></div>
+</div>
+
+<p class="muted"><a href="./">Back to Business Mate</a></p>
+
+<script type="module">
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+const db = createClient('https://rbekhztskpwrwhwdnoeo.supabase.co', 'sb_publishable_AA3BhpRvkUWCFFvDbgfYeg_sesHy3xG',
+  { auth: { storageKey: 'business-mate:auth', autoRefreshToken: true, persistSession: true } });
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+let parsed = [];
+
+const { data: { session } } = await db.auth.getSession();
+if (!session) {
+  $('who').innerHTML = 'You are not signed in. <a href="./">Open Business Mate</a>, sign in, then come back to this page.';
+} else {
+  $('who').innerHTML = `Signed in as <b>${esc(session.user.email)}</b>.`;
+  $('files').disabled = false;
+}
+
+function splitLine(line, d) {
+  const out = []; let cur = '', q = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += c; }
+    else if (c === '"') q = true; else if (c === d) { out.push(cur); cur = ''; } else cur += c;
+  }
+  out.push(cur); return out;
+}
+function rowsOf(text) {
+  text = text.replace(/^﻿/, '');
+  const lines = text.split(/\r?\n/).filter((l) => l.trim());
+  const head = lines[0] ?? '';
+  const d = (head.match(/;/g) || []).length >= (head.match(/,/g) || []).length ? ';' : ',';
+  const cols = splitLine(head, d).map((h) => h.trim().toLowerCase());
+  return { cols, rows: lines.slice(1).map((l) => splitLine(l, d)) };
+}
+function num(s) {
+  s = String(s ?? '').trim().replace(/\s/g, '');
+  if (/,\d{1,2}$/.test(s)) s = s.replace(/\./g, '').replace(',', '.'); else s = s.replace(/,/g, '');
+  return parseFloat(s);
+}
+function day(s) {
+  s = String(s ?? '').trim();
+  let m;
+  if ((m = s.match(/^(\d{4})(\d{2})(\d{2})$/))) return `${m[1]}-${m[2]}-${m[3]}`;
+  if ((m = s.match(/^(\d{4})-(\d{2})-(\d{2})/))) return `${m[1]}-${m[2]}-${m[3]}`;
+  if ((m = s.match(/^(\d{2})[-/.](\d{2})[-/.](\d{4})$/))) return `${m[3]}-${m[2]}-${m[1]}`;
+  return null;
+}
+const tail = (iban) => String(iban ?? '').replace(/\s+/g, '').slice(-4);
+const col = (cols, ...names) => cols.findIndex((c) => names.includes(c));
+// ING card payments: "MERCHANT (22 chars) CITY CCC" -> "MERCHANT", like the bank connection shows it,
+// so payee rules and Review suggestions match.
+function ingCardPayee(n) {
+  let s = n.replace(/\s+/g, ' ').trim();
+  const country = / [A-Z]{3}$/.test(s);
+  if (country) s = s.slice(0, -4);
+  if (s.length === 22) return s;
+  if (s.length > 22 && s[22] === ' ') return s.slice(0, 22).trim();
+  if ((country || s.length > 22) && s.includes(' ')) return s.slice(0, s.lastIndexOf(' ')).trim();
+  return s;
+}
+
+function parse(name, text) {
+  const { cols, rows } = rowsOf(text);
+  // ING (English or Dutch headers)
+  const iDate = col(cols, 'date', 'datum'), iName = col(cols, 'name / description', 'naam / omschrijving');
+  const iAcc = col(cols, 'account', 'rekening'), iDc = col(cols, 'debit/credit', 'af bij');
+  const iAmt = col(cols, 'amount (eur)', 'bedrag (eur)'), iMsg = col(cols, 'notifications', 'mededelingen');
+  const iCode = col(cols, 'code');
+  if (iDate >= 0 && iName >= 0 && iDc >= 0 && iAmt >= 0) {
+    const out = [];
+    let acc = '';
+    for (const r of rows) {
+      const date = day(r[iDate]); const cents = Math.round(Math.abs(num(r[iAmt])) * 100);
+      if (!date || !cents) continue;
+      acc = acc || r[iAcc];
+      const credit = /^(credit|bij)$/i.test(String(r[iDc]).trim());
+      const name = String(r[iName]).trim();
+      const card = iCode >= 0 && /^(BA|GM)$/.test(String(r[iCode]).trim());
+      out.push({ date, cents, kind: credit ? 'income' : 'expense', payee: card ? ingCardPayee(name) : name,
+        note: ((card ? name + ' ' : '') + String(r[iMsg] ?? '').trim()).trim() });
+    }
+    return { bank: 'ING', account: `ING ${tail(acc || name.match(/NL\d\d[A-Z]{4}\d+/)?.[0])}`, rows: out };
+  }
+  // bunq
+  const bDate = col(cols, 'date', 'datum'), bAmt = col(cols, 'amount', 'bedrag'), bAcc = col(cols, 'account', 'rekening');
+  const bName = col(cols, 'name', 'naam'), bDesc = col(cols, 'description', 'omschrijving'), bCp = col(cols, 'counterparty', 'tegenrekening');
+  if (bDate >= 0 && bAmt >= 0) {
+    const out = [];
+    let acc = '';
+    for (const r of rows) {
+      const date = day(r[bDate]); const v = num(r[bAmt]); const cents = Math.round(Math.abs(v) * 100);
+      if (!date || !cents) continue;
+      acc = acc || (bAcc >= 0 ? r[bAcc] : '');
+      const payee = String((bName >= 0 && r[bName]) || (bCp >= 0 && r[bCp]) || '').trim();
+      const desc = String(bDesc >= 0 ? r[bDesc] : '').replace(/\s+/g, ' ').trim();
+      out.push({ date, cents, kind: v > 0 ? 'income' : 'expense', payee: payee || desc.slice(0, 60), note: desc });
+    }
+    return { bank: 'bunq', account: `bunq ${tail(acc || name.match(/NL\d\d[A-Z]{4}\d+/)?.[0])}`, rows: out };
+  }
+  throw new Error('Not a CSV format I know (ING or bunq).');
+}
+
+function draw() {
+  if (!parsed.length) { $('list').innerHTML = ''; $('go').disabled = true; return; }
+  $('list').innerHTML = `<table><tr><th>File</th><th>Account</th><th class="n">Rows</th><th>From</th><th>To</th></tr>${parsed.map((p, i) => p.error
+    ? `<tr><td>${esc(p.name)}</td><td colspan="4" class="err">${esc(p.error)}</td></tr>`
+    : `<tr><td>${esc(p.name)}</td><td><input type="text" data-i="${i}" value="${esc(p.account)}"></td><td class="n">${p.rows.length}</td><td>${p.from}</td><td>${p.to}</td></tr>`).join('')}</table>
+    <p class="muted">The account name must match the one in Business Mate (for example ING 8225 or bunq 9933).</p>`;
+  document.querySelectorAll('input[data-i]').forEach((el) => el.addEventListener('input', () => { parsed[+el.dataset.i].account = el.value.trim(); }));
+  $('go').disabled = !parsed.some((p) => !p.error);
+}
+
+$('files').addEventListener('change', async (e) => {
+  parsed = [];
+  for (const f of e.target.files) {
+    try {
+      const p = parse(f.name, await f.text());
+      const ds = p.rows.map((r) => r.date).sort();
+      parsed.push({ name: f.name, ...p, from: ds[0] ?? '', to: ds[ds.length - 1] ?? '' });
+    } catch (err) { parsed.push({ name: f.name, error: err.message }); }
+  }
+  $('out').innerHTML = '';
+  draw();
+});
+
+$('go').addEventListener('click', async () => {
+  $('go').disabled = true; $('files').disabled = true;
+  const lines = [];
+  const show = () => { $('out').innerHTML = lines.join(''); };
+  for (const p of parsed) {
+    if (p.error) continue;
+    let added = 0, starts = null, failed = null;
+    lines.push(`<p>${esc(p.account)}: importing…</p>`); show();
+    // oldest first, in chunks, so the "before the bank feed starts" rule sees a stable start date
+    const rows = [...p.rows].sort((a, b) => a.date.localeCompare(b.date));
+    // never split one day over two chunks, so same-day same-amount payments are counted right
+    const chunks = []; let cur = [];
+    for (const r of rows) {
+      if (cur.length >= 800 && cur[cur.length - 1].date !== r.date) { chunks.push(cur); cur = []; }
+      cur.push(r);
+    }
+    if (cur.length) chunks.push(cur);
+    let done = 0;
+    for (const chunk of chunks) {
+      const { data, error } = await db.rpc('bm_import_history', { p_account: p.account, p_rows: chunk });
+      if (error) { failed = error.message; break; }
+      added += data.added; starts = data.bank_feed_starts; done += chunk.length;
+      lines[lines.length - 1] = `<p>${esc(p.account)}: ${done} of ${rows.length} checked, ${added} added…</p>`; show();
+    }
+    lines[lines.length - 1] = failed
+      ? `<p class="err">${esc(p.account)}: stopped. ${esc(failed)}</p>`
+      : `<p class="ok">${esc(p.account)}: ${added} added of ${rows.length}${starts ? ` (bank connection already has everything from ${starts})` : ''}.</p>`;
+    show();
+  }
+  lines.push('<p>Done. Open Business Mate and reload to see the history. New rows wait in Review.</p>'); show();
+  $('files').disabled = false;
+});
+</script>
+</body>
+</html>
