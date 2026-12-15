@@ -87,6 +87,17 @@ function day(s) {
 }
 const tail = (iban) => String(iban ?? '').replace(/\s+/g, '').slice(-4);
 const col = (cols, ...names) => cols.findIndex((c) => names.includes(c));
+// ING card payments: "MERCHANT (22 chars) CITY CCC" -> "MERCHANT", like the bank connection shows it,
+// so payee rules and Review suggestions match.
+function ingCardPayee(n) {
+  let s = n.replace(/\s+/g, ' ').trim();
+  const country = / [A-Z]{3}$/.test(s);
+  if (country) s = s.slice(0, -4);
+  if (s.length === 22) return s;
+  if (s.length > 22 && s[22] === ' ') return s.slice(0, 22).trim();
+  if ((country || s.length > 22) && s.includes(' ')) return s.slice(0, s.lastIndexOf(' ')).trim();
+  return s;
+}
 
 function parse(name, text) {
   const { cols, rows } = rowsOf(text);
@@ -94,6 +105,7 @@ function parse(name, text) {
   const iDate = col(cols, 'date', 'datum'), iName = col(cols, 'name / description', 'naam / omschrijving');
   const iAcc = col(cols, 'account', 'rekening'), iDc = col(cols, 'debit/credit', 'af bij');
   const iAmt = col(cols, 'amount (eur)', 'bedrag (eur)'), iMsg = col(cols, 'notifications', 'mededelingen');
+  const iCode = col(cols, 'code');
   if (iDate >= 0 && iName >= 0 && iDc >= 0 && iAmt >= 0) {
     const out = [];
     let acc = '';
@@ -102,7 +114,10 @@ function parse(name, text) {
       if (!date || !cents) continue;
       acc = acc || r[iAcc];
       const credit = /^(credit|bij)$/i.test(String(r[iDc]).trim());
-      out.push({ date, cents, kind: credit ? 'income' : 'expense', payee: String(r[iName]).trim(), note: String(r[iMsg] ?? '').trim() });
+      const name = String(r[iName]).trim();
+      const card = iCode >= 0 && /^(BA|GM)$/.test(String(r[iCode]).trim());
+      out.push({ date, cents, kind: credit ? 'income' : 'expense', payee: card ? ingCardPayee(name) : name,
+        note: ((card ? name + ' ' : '') + String(r[iMsg] ?? '').trim()).trim() });
     }
     return { bank: 'ING', account: `ING ${tail(acc || name.match(/NL\d\d[A-Z]{4}\d+/)?.[0])}`, rows: out };
   }
