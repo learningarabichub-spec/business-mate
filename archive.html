@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Business Mate · Archive</title>
+<style>
+  :root { color-scheme: light dark; --b: #8884; }
+  body { font: 15px/1.5 system-ui, -apple-system, sans-serif; max-width: 860px; margin: 40px auto; padding: 0 16px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .muted { opacity: .7; }
+  .card { border: 1px solid var(--b); border-radius: 12px; padding: 16px; margin: 16px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--b); }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  button { font: inherit; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--b); cursor: pointer; }
+  button.primary { background: #1f6f5c; color: #fff; border-color: #1f6f5c; }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=search] { font: inherit; padding: 6px 10px; width: 100%; box-sizing: border-box; border-radius: 8px; border: 1px solid var(--b); }
+  .err { color: #c0392b; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<h1>Archive</h1>
+<p class="muted">Everything up to 30 September 2026, kept safe and out of the way. Business Mate itself now starts on 1 October 2026, so Review, Invoices and totals only show new money.</p>
+
+<div class="card" id="who">Checking sign-in…</div>
+
+<div class="card" id="sum" hidden>
+  <p><button class="primary" id="xlsx">Download Archive (Excel)</button> <button id="csv">Download CSV</button></p>
+  <div id="years"></div>
+</div>
+
+<div class="card" id="look" hidden>
+  <input type="search" id="q" placeholder="Search the archive: payee, note, category, amount or date">
+  <div id="hits"></div>
+</div>
+
+<p class="muted"><a href="./">Back to Business Mate</a></p>
+
+<script type="module">
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+const db = createClient('https://rbekhztskpwrwhwdnoeo.supabase.co', 'sb_publishable_AA3BhpRvkUWCFFvDbgfYeg_sesHy3xG',
+  { auth: { storageKey: 'business-mate:auth', autoRefreshToken: true, persistSession: true } });
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const eur = (c) => (c / 100).toLocaleString('nl-NL', { style: 'currency', currency: 'EUR' });
+let rows = [];
+
+const { data: { session } } = await db.auth.getSession();
+if (!session) {
+  $('who').innerHTML = 'You are not signed in. <a href="./">Open Business Mate</a>, sign in, then come back to this page.';
+} else {
+  $('who').textContent = 'Loading the archive…';
+  try {
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await db.from('bm_transactions_archive')
+        .select('date,cents,kind,scope,category,payee,note,account,reviewed,transfer,vat_rate')
+        .order('date').order('id').range(from, from + 999);
+      if (error) throw error;
+      rows.push(...data);
+      $('who').textContent = `Loading the archive… ${rows.length}`;
+      if (data.length < 1000) break;
+    }
+    $('who').innerHTML = `Signed in as <b>${esc(session.user.email)}</b>. ${rows.length.toLocaleString('en')} archived transactions, ${esc(rows[0]?.date ?? '')} to ${esc(rows[rows.length - 1]?.date ?? '')}.`;
+    drawYears(); $('sum').hidden = false; $('look').hidden = false;
+  } catch (e) {
+    $('who').innerHTML = `<span class="err">Could not load the archive: ${esc(e.message)}</span>`;
+  }
+}
+
+function byYear() {
+  const m = new Map();
+  for (const r of rows) {
+    const y = r.date.slice(0, 4);
+    if (!m.has(y)) m.set(y, { n: 0, bi: 0, be: 0, pi: 0, pe: 0, tr: 0 });
+    const s = m.get(y); s.n++;
+    if (r.transfer) { s.tr++; continue; }
+    const k = (r.scope === 'business' ? 'b' : 'p') + (r.kind === 'income' ? 'i' : 'e');
+    s[k] += r.cents;
+  }
+  return m;
+}
+
+function drawYears() {
+  let h = '<table><tr><th>Year</th><th class="n">Rows</th><th class="n">Business in</th><th class="n">Business out</th><th class="n">Personal in</th><th class="n">Personal out</th></tr>';
+  for (const [y, s] of byYear()) h += `<tr><td>${y}</td><td class="n">${s.n}</td><td class="n">${eur(s.bi)}</td><td class="n">${eur(s.be)}</td><td class="n">${eur(s.pi)}</td><td class="n">${eur(s.pe)}</td></tr>`;
+  $('years').innerHTML = h + '</table><p class="muted">Moves between your own accounts are left out of these totals.</p>';
+}
+
+const table = () => rows.map((r) => ({
+  Date: r.date, Amount: (r.kind === 'income' ? 1 : -1) * r.cents / 100, Type: r.transfer ? 'own transfer' : r.kind,
+  Scope: r.scope, Category: r.category, Payee: r.payee, Note: r.note, Account: r.account,
+  Reviewed: r.reviewed ? 'yes' : 'no', VAT: r.vat_rate ?? '',
+}));
+
+function save(blob, name) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+$('csv').addEventListener('click', () => {
+  const t = table(), cols = Object.keys(t[0] ?? {});
+  const q = (v) => /[",;\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
+  save(new Blob(['\ufeff' + [cols.join(','), ...t.map((r) => cols.map((c) => q(r[c] ?? '')).join(','))].join('\n')], { type: 'text/csv' }), 'Archive.csv');
+});
+
+$('xlsx').addEventListener('click', async () => {
+  $('xlsx').disabled = true; $('xlsx').textContent = 'Building…';
+  try {
+    const XLSX = await import('https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs');
+    const wb = XLSX.utils.book_new();
+    const sum = [...byYear()].map(([y, s]) => ({ Year: +y, Rows: s.n, 'Business in': s.bi / 100, 'Business out': s.be / 100, 'Personal in': s.pi / 100, 'Personal out': s.pe / 100, 'Own transfers': s.tr }));
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sum), 'Summary');
+    const t = table();
+    for (const y of [...new Set(t.map((r) => r.Date.slice(0, 4)))]) {
+      const ws = XLSX.utils.json_to_sheet(t.filter((r) => r.Date.startsWith(y)));
+      ws['!cols'] = [{ wch: 11 }, { wch: 11 }, { wch: 12 }, { wch: 9 }, { wch: 20 }, { wch: 32 }, { wch: 50 }, { wch: 14 }, { wch: 8 }, { wch: 5 }];
+      XLSX.utils.book_append_sheet(wb, ws, y);
+    }
+    XLSX.writeFile(wb, 'Archive.xlsx');
+  } catch (e) { alert('Could not build the Excel file: ' + e.message); }
+  $('xlsx').disabled = false; $('xlsx').textContent = 'Download Archive (Excel)';
+});
+
+$('q').addEventListener('input', () => {
+  const q = $('q').value.trim().toLowerCase();
+  if (q.length < 2) { $('hits').innerHTML = ''; return; }
+  const hits = rows.filter((r) => `${r.date} ${r.payee} ${r.note} ${r.category} ${(r.cents / 100).toFixed(2)}`.toLowerCase().includes(q));
+  let h = `<p class="muted">${hits.length} found${hits.length > 200 ? ', showing the first 200' : ''}.</p><table><tr><th>Date</th><th>Payee</th><th>Category</th><th class="n">Amount</th></tr>`;
+  for (const r of hits.slice(0, 200)) h += `<tr><td>${r.date}</td><td>${esc(r.payee)}<div class="muted">${esc(r.note).slice(0, 90)}</div></td><td>${esc(r.scope)} · ${esc(r.transfer ? 'own transfer' : r.category)}</td><td class="n">${r.kind === 'income' ? '' : '−'}${eur(r.cents)}</td></tr>`;
+  $('hits').innerHTML = h + '</table>';
+});
+</script>
+</body>
+</html>
