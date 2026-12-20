@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#0f3d3a">
+<title>Business Mate · Numbers with Arabic Hub</title>
+<style>
+  :root { color-scheme: light dark; --b: #8884; }
+  body { font: 15px/1.5 system-ui, -apple-system, sans-serif; max-width: 900px; margin: 32px auto; padding: 0 16px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .muted { opacity: .7; }
+  .card { border: 1px solid var(--b); border-radius: 12px; padding: 16px; margin: 16px 0; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+  .tile { border: 1px solid var(--b); border-radius: 12px; padding: 12px; }
+  .tile b { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--b); }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tr.total td { font-weight: 600; }
+  .neg { color: #c0392b; }
+  .pos { color: #1f8a4c; }
+  a.btn, button { font: inherit; padding: 8px 16px; border-radius: 8px; border: 1px solid #1f6f5c; cursor: pointer; background: #1f6f5c; color: #fff; text-decoration: none; display: inline-block; }
+  select { font: inherit; padding: 4px 8px; }
+  .err { color: #c0392b; }
+  .wrap { overflow-x: auto; }
+</style>
+</head>
+<body>
+<h1>Numbers with Arabic Hub</h1>
+<p class="muted">Sales from the Arabic Hub app next to your Business Mate bank figures. This page only reads; it changes nothing in the Hub or in Business Mate.</p>
+
+<div class="card" id="who">Checking sign-in…</div>
+<div id="main" hidden>
+  <p><a class="btn" href="./">Open Business Mate</a>
+     &nbsp;<label>Year <select id="year"></select></label></p>
+  <div class="tiles" id="tiles"></div>
+  <div class="card wrap"><table id="tbl"></table></div>
+  <div class="card muted" style="font-size:14px">
+    <b>How these are counted</b><br>
+    <b>Hub sales</b>: invoices minus credit notes in the Hub's Accounting (Plug&amp;Pay and app orders), by invoice date, without VAT. Other currencies are turned into euros at that month's rate.<br>
+    <b>Teacher pay</b>: payouts recorded in the Hub's Payroll. These are usually also in your bank expenses, so they are shown for information and not taken off twice.<br>
+    <b>Bank in / Bank costs</b>: business transactions in Business Mate, without transfers between your own accounts. Months before October 2026 are in the Archive.<br>
+    <b>Result</b> = Hub sales − bank costs.
+  </div>
+</div>
+
+<script type="module">
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+const db = createClient('https://rbekhztskpwrwhwdnoeo.supabase.co', 'sb_publishable_AA3BhpRvkUWCFFvDbgfYeg_sesHy3xG',
+  { auth: { storageKey: 'business-mate:auth', autoRefreshToken: true, persistSession: true, detectSessionInUrl: false } });
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const eur = new Intl.NumberFormat('nl-NL', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0 });
+const money = (n) => eur.format(Math.round(n));
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+// The Business Mate button in the Hub sends a one-time sign-in code after #bm_login=.
+const m = location.hash.match(/bm_login=([^&]+)/);
+if (m) {
+  history.replaceState(null, '', location.pathname + location.search);
+  const { error } = await db.auth.verifyOtp({ token_hash: decodeURIComponent(m[1]), type: 'magiclink' });
+  if (error) console.warn('One-time sign-in did not work:', error.message);
+}
+
+const { data: { session } } = await db.auth.getSession();
+if (!session) {
+  $('who').innerHTML = 'You are not signed in. <a href="./">Open Business Mate</a>, sign in with the same email and password as the Arabic Hub app, then come back to this page.';
+} else {
+  const { data: member } = await db.from('bm_members').select('user_id').eq('user_id', session.user.id);
+  if (!member?.length) {
+    $('who').innerHTML = `Signed in as <b>${esc(session.user.email)}</b>, but this account has no Business Mate access.`;
+  } else {
+    $('who').innerHTML = `Signed in as <b>${esc(session.user.email)}</b>.`;
+    $('main').hidden = false;
+    const now = new Date().getFullYear();
+    $('year').innerHTML = [now, now - 1, now - 2].map((y) => `<option>${y}</option>`).join('');
+    $('year').onchange = () => show(Number($('year').value));
+    show(now);
+  }
+}
+
+async function all(q) {
+  const out = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await q().range(from, from + 999);
+    if (error) throw error;
+    out.push(...data);
+    if (data.length < 1000) return out;
+  }
+}
+
+async function show(year) {
+  const a = `${year}-01-01`, b = `${year}-12-31`;
+  $('tiles').innerHTML = '';
+  $('tbl').innerHTML = '<tr><td>Loading…</td></tr>';
+  try {
+    const [docs, pays, txs, fx] = await Promise.all([
+      all(() => db.from('acc_docs').select('id,doc_date,currency,gross,vat_amount').gte('doc_date', a).lte('doc_date', b).order('id')),
+      all(() => db.from('payouts').select('id,paid_on,amount').gte('paid_on', a).lte('paid_on', b).order('id')),
+      all(() => db.from('bm_transactions').select('id,date,cents,kind,transfer').eq('scope', 'business').gte('date', a).lte('date', b).order('id')),
+      all(() => db.from('acc_fx').select('day,currency,rate').gte('day', `${year - 1}-12-01`).lte('day', b).order('day')),
+    ]);
+    // Latest rate per currency per month (units per euro), with the latest one known as fallback.
+    const rate = {}, last = {};
+    for (const r of fx) { rate[`${r.currency}${r.day.slice(0, 7)}`] = Number(r.rate); last[r.currency] = Number(r.rate); }
+    const toEur = (amount, cur, month) => {
+      if (!cur || cur === 'EUR') return amount;
+      const r = rate[`${cur}${month}`] || last[cur];
+      return r ? amount / r : amount;
+    };
+    const rows = MONTHS.map(() => ({ sales: 0, pay: 0, bin: 0, bout: 0, bank: false }));
+    for (const d of docs) {
+      const mo = d.doc_date.slice(0, 7);
+      rows[Number(mo.slice(5)) - 1].sales += toEur(Number(d.gross) - Number(d.vat_amount || 0), d.currency, mo);
+    }
+    for (const p of pays) if (p.paid_on) rows[Number(p.paid_on.slice(5, 7)) - 1].pay += Number(p.amount);
+    for (const t of txs) {
+      if (t.transfer) continue;
+      const r = rows[Number(t.date.slice(5, 7)) - 1];
+      r.bank = true;
+      if (t.kind === 'income') r.bin += t.cents / 100; else if (t.kind === 'expense') r.bout += t.cents / 100;
+    }
+    const sum = (k) => rows.reduce((s, r) => s + r[k], 0);
+    const tot = { sales: sum('sales'), pay: sum('pay'), bin: sum('bin'), bout: sum('bout') };
+    const res = (s, o) => `<span class="${s - o < 0 ? 'neg' : 'pos'}">${money(s - o)}</span>`;
+    $('tiles').innerHTML = [
+      ['Hub sales (no VAT)', money(tot.sales)],
+      ['Teacher pay', money(tot.pay)],
+      ['Bank costs', money(tot.bout)],
+      ['Result', res(tot.sales, tot.bout)],
+    ].map(([k, v]) => `<div class="tile"><span class="muted">${k} ${year}</span><b>${v}</b></div>`).join('');
+    const thisMonth = new Date().toISOString().slice(0, 7);
+    $('tbl').innerHTML =
+      '<tr><th>Month</th><th class="n">Hub sales</th><th class="n">Teacher pay</th><th class="n">Bank in</th><th class="n">Bank costs</th><th class="n">Result</th></tr>' +
+      rows.map((r, i) => {
+        const mo = `${year}-${String(i + 1).padStart(2, '0')}`;
+        if (mo > thisMonth) return '';
+        const bank = (n) => (r.bank ? money(n) : '<span class="muted">–</span>');
+        return `<tr><td>${MONTHS[i]}</td><td class="n">${money(r.sales)}</td><td class="n">${money(r.pay)}</td><td class="n">${bank(r.bin)}</td><td class="n">${bank(r.bout)}</td><td class="n">${r.bank ? res(r.sales, r.bout) : '<span class="muted">–</span>'}</td></tr>`;
+      }).join('') +
+      `<tr class="total"><td>${year}</td><td class="n">${money(tot.sales)}</td><td class="n">${money(tot.pay)}</td><td class="n">${money(tot.bin)}</td><td class="n">${money(tot.bout)}</td><td class="n">${res(tot.sales, tot.bout)}</td></tr>`;
+  } catch (e) {
+    $('tbl').innerHTML = `<tr><td class="err">Could not load the numbers: ${esc(e.message || e)}</td></tr>`;
+  }
+}
+</script>
+</body>
+</html>
